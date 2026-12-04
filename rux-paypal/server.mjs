@@ -1,0 +1,40 @@
+import http from 'node:http';
+import {randomUUID, randomBytes} from 'node:crypto';
+import {readFileSync, mkdirSync, writeFileSync, renameSync, existsSync} from 'node:fs';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+const root=path.dirname(fileURLToPath(import.meta.url));
+const port=Number(process.env.PORT||3000);
+const origin=(process.env.PUBLIC_ORIGIN||'').replace(/\/$/,'');
+const client=process.env.PAYPAL_CLIENT_ID, secret=process.env.PAYPAL_CLIENT_SECRET;
+const enabled=Boolean(client&&secret&&/^https:\/\/[^/]+$/.test(origin)&&process.env.AUTHORIZED_FULFILLMENT==='yes');
+const base='https://api-m.paypal.com';
+const folder=process.env.DATA_DIR||path.join(root,'data');
+mkdirSync(folder,{recursive:true,mode:0o700});
+const catalog=new Map([[5,400],[10,800],[15,1200],[20,1700],[25,2200],[50,4500],[75,7000],[100,10000]]);
+const ordersFile=path.join(folder,'orders.json');
+let orders=existsSync(ordersFile)?JSON.parse(readFileSync(ordersFile,'utf8')):{};
+function save(){writeFileSync(ordersFile+'.tmp',JSON.stringify(orders,null,2),{mode:0o600});renameSync(ordersFile+'.tmp',ordersFile);}
+function json(res,status,data){res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(data));}
+function page(res,status,message,form=''){res.writeHead(status,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store'});res.end(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>RUX | Checkout</title><style>body{background:#090a0b;color:#fff;font:16px system-ui;max-width:520px;margin:12vh auto;padding:24px}main{background:#171a1b;padding:30px;border-radius:20px}button,a{display:inline-block;padding:13px 20px;background:#b9ff66;color:#101609;border:0;border-radius:10px;font:inherit;font-weight:bold;text-decoration:none;margin:12px 0}p{line-height:1.6}</style><main><h1>RUX Store</h1><p>${message}</p>${form}<p><a href="/">Back to store</a></p></main></html>`);}
+async function body(req){let s='';for await(const c of req){s+=c;if(s.length>16384)throw Error('Request too large');}return s;}
+async function pp(url,method='GET',data,requestId){const tokenRes=await fetch(base+'/v1/oauth2/token',{method:'POST',headers:{Authorization:'Basic '+Buffer.from(client+':'+secret).toString('base64'),'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=client_credentials',signal:AbortSignal.timeout(15000)});if(!tokenRes.ok)throw Error('PayPal authentication failed');const {access_token}=await tokenRes.json();const headers={Authorization:'Bearer '+access_token,'Content-Type':'application/json',Prefer:'return=representation'};if(requestId)headers['PayPal-Request-Id']=requestId;const r=await fetch(base+url,{method,headers,body:data===undefined?undefined:JSON.stringify(data),signal:AbortSignal.timeout(20000)});const j=await r.json();if(!r.ok)throw Error('PayPal request failed: '+r.status);return j;}
+function validate(payload){const recipient=String(payload.recipient||'');if(!/^[A-Za-z0-9_]{3,20}$/.test(recipient)||!Array.isArray(payload.items)||!payload.items.length||payload.items.length>8)throw Error('Invalid recipient or cart');let cents=0,robux=0,seen=new Set();for(const {id,quantity} of payload.items){if(!catalog.has(id)||seen.has(id)||!Number.isInteger(quantity)||quantity<1||quantity>99)throw Error('Invalid package or quantity');seen.add(id);cents+=id*100*quantity;robux+=catalog.get(id)*quantity;}if(cents>100000)throw Error('Maximum order is €1,000');return {recipient,robux,amount:(cents/100).toFixed(2)};}
+const active=new Set();
+const server=http.createServer(async(req,res)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Frame-Options','DENY');const url=new URL(req.url,'http://localhost');try{
+if(req.method==='GET'&&url.pathname==='/'){res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'});return res.end(readFileSync(path.join(root,'public/index.html')));}
+if(req.method==='GET'&&url.pathname==='/api/config')return json(res,200,{enabled});
+if(req.method==='POST'&&url.pathname==='/api/orders'){
+ if(!enabled)return json(res,503,{error:'Checkout is not configured or authorized.'});if(req.headers.origin!==origin)return json(res,403,{error:'Invalid origin'});
+ let cart;try{cart=validate(JSON.parse(await body(req)));}catch(e){return json(res,400,{error:'Invalid cart or recipient.'});}
+ const id=randomUUID(),nonce=randomBytes(24).toString('hex');const o={...cart,id,nonce,status:'CREATING',created:new Date().toISOString()};orders[id]=o;save();
+ const response=await pp('/v2/checkout/orders','POST',{intent:'CAPTURE',purchase_units:[{reference_id:id,custom_id:id,description:`${cart.robux} Robux – manual fulfillment`,amount:{currency_code:'EUR',value:cart.amount}}],payment_source:{paypal:{experience_context:{user_action:'PAY_NOW',shipping_preference:'NO_SHIPPING',return_url:`${origin}/return?id=${id}&key=${nonce}`,cancel_url:`${origin}/cancel`}}}},id);
+ const approval=response.links?.find(l=>l.rel==='payer-action'||l.rel==='approve')?.href;const dest=approval&&new URL(approval);if(!dest||dest.protocol!=='https:'||!['www.paypal.com','paypal.com'].includes(dest.hostname)||!response.id)throw Error('Invalid PayPal response');o.paypalId=response.id;o.status='AWAITING_PAYMENT';save();return json(res,201,{approvalUrl:approval});}
+if(req.method==='GET'&&url.pathname==='/cancel')return page(res,200,'Payment canceled. No order was captured by this checkout.');
+if(req.method==='GET'&&url.pathname==='/return'){
+ const o=orders[url.searchParams.get('id')];if(!enabled||!o||o.nonce!==url.searchParams.get('key')||o.paypalId!==url.searchParams.get('token'))return page(res,400,'Invalid checkout session.');if(o.status==='PAID')return page(res,200,'Payment already verified. Awaiting manual fulfillment.');return page(res,200,`Confirm payment of €${o.amount} for ${o.robux} Robux. Delivery is handled separately by the merchant.`,`<form method="post" action="/capture"><input type="hidden" name="id" value="${o.id}"><input type="hidden" name="key" value="${o.nonce}"><button>Confirm PayPal payment</button></form>`);}
+if(req.method==='POST'&&url.pathname==='/capture'){
+ if(!enabled||req.headers.origin!==origin)return page(res,403,'Checkout unavailable.');const p=new URLSearchParams(await body(req));const o=orders[p.get('id')];if(!o||o.nonce!==p.get('key')||!o.paypalId)return page(res,400,'Invalid checkout session.');if(o.status==='PAID')return page(res,200,'Payment already verified. Awaiting manual fulfillment.');if(active.has(o.id))return page(res,409,'Payment verification is already in progress.');active.add(o.id);try{let result=await pp('/v2/checkout/orders/'+encodeURIComponent(o.paypalId));if(result.status==='APPROVED')result=await pp('/v2/checkout/orders/'+encodeURIComponent(o.paypalId)+'/capture','POST',{},o.id+'-capture');const unit=result.purchase_units?.[0],capture=unit?.payments?.captures?.[0];if(result.id!==o.paypalId||unit?.reference_id!==o.id||capture?.amount?.currency_code!=='EUR'||capture?.amount?.value!==o.amount||!capture?.id||capture?.status!=='COMPLETED'||result.status!=='COMPLETED'){o.status='REVIEW_REQUIRED';save();return page(res,409,'Payment is not confirmed. Contact the merchant before attempting another payment.');}o.status='PAID';o.captureId=capture.id;o.paidAt=new Date().toISOString();save();return page(res,200,`Payment verified: €${o.amount}. Order ${o.id}. Awaiting manual fulfillment.`);}finally{active.delete(o.id);}}
+return json(res,404,{error:'Not found'});
+}catch(e){console.error(e.message);if(url.pathname==='/capture')return page(res,502,'Payment verification failed. Do not pay again. Contact the merchant to check your order.');return json(res,502,{error:'Unable to complete request. Contact the merchant if payment was attempted.'});}});
+server.listen(port,'0.0.0.0',()=>console.log(`RUX running on ${port}; PayPal checkout ${enabled?'enabled':'disabled'}`));
